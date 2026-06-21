@@ -41,7 +41,30 @@
 
             <div class="track-info">
                 <h2 id="trackTitle">白噪音 - 雨声</h2>
-                <p class="track-progress" id="trackProgress">00:00 / --:--</p>
+            </div>
+
+            <div class="progress-control">
+                <div class="progress-time-row">
+                    <span class="progress-label">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                            <circle cx="12" cy="12" r="10"/>
+                            <polyline points="12 6 12 12 16 14"/>
+                        </svg>
+                        播放进度 (拖动同步到所有设备)
+                    </span>
+                    <span class="track-progress" id="trackProgress">00:00</span>
+                </div>
+                <div class="progress-slider-wrapper">
+                    <span class="progress-start-marker">0s</span>
+                    <input type="range" id="progressSlider" min="0" max="600" step="0.1" value="0" class="progress-slider" disabled>
+                    <span class="progress-end-marker" id="progressEndMarker">600s</span>
+                </div>
+                <div class="progress-sync-hint" id="progressSyncHint" style="display: none;">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <polyline points="20 6 9 17 4 12"/>
+                    </svg>
+                    <span id="progressSyncHintText">已同步到所有设备</span>
+                </div>
             </div>
 
             <div class="audio-selector">
@@ -102,7 +125,7 @@
                     <span>接力到本设备</span>
                 </button>
                 <div class="other-devices" id="otherDevices" style="display: none;">
-                    <p>其他在线设备:</p>
+                    <p>播放组设备 (<span id="deviceCount">0</span>/3):</p>
                     <div id="devicesList"></div>
                 </div>
             </div>

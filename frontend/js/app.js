@@ -82,10 +82,14 @@ class AudioRelayPlayer {
         this.ws = null;
         this.deviceId = null;
         this.userId = null;
+        this.maxDevices = 3;
         this.isRelaying = false;
         this.heartbeatInterval = null;
         this.stateUpdateInterval = null;
         this.relaySafetyTimeout = null;
+        this.syncDebounceTimer = null;
+        this.progressHintTimer = null;
+        this.isDraggingProgress = false;
         this.currentState = {
             audio_url: '',
             progress: 0,
@@ -97,6 +101,7 @@ class AudioRelayPlayer {
         this.relayRequestSendTime = 0;
         this.pendingRelayRequest = false;
         this.lastServerClockOffset = 0;
+        this.volumeUploadTimer = null;
     }
 
     async init() {
@@ -136,6 +141,7 @@ class AudioRelayPlayer {
             const vol = parseFloat(e.target.value);
             this.player.setVolume(vol);
             document.getElementById('volumeValue').textContent = Math.round(vol * 100) + '%';
+            this.debouncedSaveVolumePref(vol);
         });
 
         document.getElementById('audioSelect').addEventListener('change', (e) => {
@@ -147,7 +153,140 @@ class AudioRelayPlayer {
 
         document.getElementById('relayBtn').addEventListener('click', () => this.initiateRelay());
 
+        this.setupProgressSlider();
+
         this.updateTrackTitle(this.player.getAudioType());
+    }
+
+    setupProgressSlider() {
+        const slider = document.getElementById('progressSlider');
+        slider.disabled = false;
+
+        slider.addEventListener('mousedown', () => {
+            this.isDraggingProgress = true;
+            slider.classList.add('dragging');
+        });
+
+        slider.addEventListener('touchstart', () => {
+            this.isDraggingProgress = true;
+            slider.classList.add('dragging');
+        });
+
+        slider.addEventListener('mouseup', (e) => {
+            if (!this.isDraggingProgress) return;
+            this.isDraggingProgress = false;
+            slider.classList.remove('dragging');
+            this.handleSeekComplete(parseFloat(e.target.value), true);
+        });
+
+        slider.addEventListener('touchend', (e) => {
+            if (!this.isDraggingProgress) return;
+            this.isDraggingProgress = false;
+            slider.classList.remove('dragging');
+            const val = parseFloat(slider.value);
+            this.handleSeekComplete(val, true);
+        });
+
+        slider.addEventListener('input', (e) => {
+            const val = parseFloat(e.target.value);
+            this.updateProgressDisplay(val);
+            if (this.isDraggingProgress) {
+                this.player.seek(val, true);
+            }
+        });
+
+        slider.addEventListener('change', (e) => {
+            if (!this.isDraggingProgress) {
+                this.handleSeekComplete(parseFloat(e.target.value), true);
+            }
+        });
+    }
+
+    handleSeekComplete(progress, isLocal) {
+        this.player.seek(progress, true);
+        this.currentState.progress = progress;
+        this.updateProgressDisplay(progress);
+
+        if (isLocal) {
+            this.showSyncHint('正在同步到所有设备...', false);
+            this.sendSyncProgress(progress);
+        } else {
+            this.showSyncHint('已接收远程同步', true);
+        }
+    }
+
+    updateProgressDisplay(progress) {
+        const minutes = Math.floor(progress / 60);
+        const seconds = Math.floor(progress % 60);
+        const timeStr = `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+        document.getElementById('trackProgress').textContent = timeStr;
+
+        const slider = document.getElementById('progressSlider');
+        if (!this.isDraggingProgress) {
+            slider.value = String(Math.min(progress, 600));
+        }
+
+        const maxSec = 600;
+        const maxMin = Math.floor(maxSec / 60);
+        const maxS = maxSec % 60;
+        document.getElementById('progressEndMarker').textContent = `${maxMin}:${String(maxS).padStart(2, '0')}`;
+    }
+
+    showSyncHint(text, isRemote) {
+        const hint = document.getElementById('progressSyncHint');
+        const hintText = document.getElementById('progressSyncHintText');
+        
+        if (this.progressHintTimer) {
+            clearTimeout(this.progressHintTimer);
+        }
+
+        hintText.textContent = text;
+        hint.classList.remove('remote-sync');
+        if (isRemote) {
+            hint.classList.add('remote-sync');
+        }
+        
+        hint.style.animation = 'none';
+        hint.offsetHeight;
+        hint.style.animation = '';
+        hint.style.display = 'flex';
+
+        this.progressHintTimer = setTimeout(() => {
+            hint.style.display = 'none';
+            this.progressHintTimer = null;
+        }, 2000);
+    }
+
+    debouncedSaveVolumePref(volume) {
+        if (this.volumeUploadTimer) {
+            clearTimeout(this.volumeUploadTimer);
+        }
+        this.volumeUploadTimer = setTimeout(() => {
+            this.saveDeviceVolumePref(volume);
+        }, 300);
+    }
+
+    saveDeviceVolumePref(volume) {
+        if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.deviceId) return;
+        this.ws.send(JSON.stringify({
+            type: 'volume_update',
+            data: {
+                device_id: this.deviceId,
+                volume: volume
+            }
+        }));
+    }
+
+    sendSyncProgress(progress) {
+        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+        this.ws.send(JSON.stringify({
+            type: 'sync_progress',
+            data: {
+                audio_url: this.player.getAudioType(),
+                progress: progress,
+                is_playing: this.player.isPlayingState()
+            }
+        }));
     }
 
     updateTrackTitle(audioType) {
@@ -195,7 +334,9 @@ class AudioRelayPlayer {
             case 'connected':
                 this.deviceId = data.device_id;
                 this.userId = data.user_id;
+                this.maxDevices = data.max_devices || 3;
                 document.getElementById('deviceIdDisplay').textContent = '设备: ' + this.deviceId.substring(0, 8);
+                this.loadDeviceVolumePref();
                 break;
 
             case 'pong':
@@ -206,6 +347,14 @@ class AudioRelayPlayer {
                 this.handleStateUpdate(data);
                 break;
 
+            case 'sync_progress':
+                this.handleSyncProgress(data);
+                break;
+
+            case 'device_list':
+                this.handleDeviceList(data);
+                break;
+
             case 'relay':
                 this.handleRelayCommand(data);
                 break;
@@ -214,8 +363,28 @@ class AudioRelayPlayer {
                 console.error('WebSocket error:', data.message);
                 if (data.message === 'Invalid token') {
                     this.auth.logout();
+                } else if (data.message.includes('Maximum')) {
+                    alert('设备数已达上限（最多 ' + this.maxDevices + ' 台），请先断开其他设备');
                 }
                 break;
+        }
+    }
+
+    async loadDeviceVolumePref() {
+        if (!this.deviceId) return;
+        try {
+            const response = await fetch(`${API_BASE}/api/device/volume/${this.userId}/${this.deviceId}`);
+            if (response.ok) {
+                const data = await response.json();
+                const savedVol = data.volume;
+                if (savedVol !== undefined && savedVol !== null) {
+                    this.player.setVolume(savedVol);
+                    document.getElementById('volumeSlider').value = String(savedVol);
+                    document.getElementById('volumeValue').textContent = Math.round(savedVol * 100) + '%';
+                }
+            }
+        } catch (e) {
+            console.error('Failed to load volume pref:', e);
         }
     }
 
@@ -229,6 +398,7 @@ class AudioRelayPlayer {
                     this.updateTrackTitle(state.audio_url);
                     this.player.setAudioType(state.audio_url);
                 }
+                this.updateProgressDisplay(state.progress || 0);
             }
         } catch (e) {
             console.error('Failed to load initial state:', e);
@@ -252,6 +422,8 @@ class AudioRelayPlayer {
         if (this.isRelaying) return;
         await this.player.stop();
         this.updatePlayUI(false);
+        this.currentState.progress = this.player.getProgress();
+        this.updateProgressDisplay(this.currentState.progress);
         this.sendStateUpdate();
     }
 
@@ -281,11 +453,9 @@ class AudioRelayPlayer {
     }
 
     updateProgressUI() {
+        if (this.isDraggingProgress) return;
         const progress = this.player.getProgress();
-        const minutes = Math.floor(progress / 60);
-        const seconds = Math.floor(progress % 60);
-        const timeStr = `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
-        document.getElementById('trackProgress').textContent = `${timeStr} / ∞`;
+        this.updateProgressDisplay(progress);
     }
 
     sendStateUpdate() {
@@ -317,6 +487,110 @@ class AudioRelayPlayer {
             this.updateTrackTitle(data.audio_url);
             this.player.setAudioType(data.audio_url);
         }
+
+        if (data.is_playing !== this.player.isPlayingState()) {
+            if (data.is_playing) {
+                this.player.play(data.progress, 0.1);
+                this.updatePlayUI(true);
+            } else {
+                this.player.stop();
+                this.updatePlayUI(false);
+                this.updateProgressDisplay(data.progress);
+            }
+        }
+    }
+
+    handleSyncProgress(data) {
+        const { from_device_id, audio_url, progress, is_playing, timestamp } = data;
+
+        if (from_device_id === this.deviceId) return;
+
+        this.currentState = {
+            ...this.currentState,
+            audio_url,
+            progress,
+            is_playing,
+            device_id: from_device_id
+        };
+
+        if (audio_url && audio_url !== this.player.getAudioType()) {
+            this.updateTrackTitle(audio_url);
+            this.player.setAudioType(audio_url);
+        }
+
+        const now = Date.now() / 1000;
+        const oneWay = this.rtt / 2;
+        const adjusted = progress + Math.max(0, (now - timestamp) + oneWay);
+
+        if (is_playing) {
+            if (!this.player.isPlayingState()) {
+                this.player.play(adjusted, 0.15);
+                this.updatePlayUI(true);
+            } else {
+                this.player.seek(adjusted, true);
+            }
+        } else {
+            if (this.player.isPlayingState()) {
+                this.player.stop();
+                this.updatePlayUI(false);
+            }
+            this.player.seek(adjusted, true);
+        }
+
+        this.updateProgressDisplay(adjusted);
+        this.handleSeekComplete(adjusted, false);
+    }
+
+    handleDeviceList(data) {
+        const devices = data.devices || [];
+        const container = document.getElementById('devicesList');
+        const section = document.getElementById('otherDevices');
+        const countSpan = document.getElementById('deviceCount');
+
+        countSpan.textContent = devices.length;
+
+        if (devices.length <= 1) {
+            section.style.display = 'none';
+            return;
+        }
+
+        section.style.display = 'block';
+        container.innerHTML = '';
+
+        devices.forEach(dev => {
+            const chip = document.createElement('div');
+            chip.className = 'device-chip' + (dev.device_id === this.deviceId ? ' current-device' : '');
+            
+            const idSpan = document.createElement('div');
+            idSpan.className = 'chip-device-id';
+            idSpan.textContent = dev.device_id.substring(0, 8);
+            chip.appendChild(idSpan);
+
+            const volRow = document.createElement('div');
+            volRow.className = 'chip-volume';
+            
+            const volPercent = (dev.volume !== undefined && dev.volume !== null)
+                ? Math.round(dev.volume * 100)
+                : '?';
+            
+            const volBar = document.createElement('div');
+            volBar.className = 'chip-volume-bar';
+            const volFill = document.createElement('div');
+            volFill.className = 'chip-volume-fill';
+            volFill.style.width = (dev.volume !== undefined && dev.volume !== null)
+                ? (dev.volume * 100) + '%'
+                : '0%';
+            volBar.appendChild(volFill);
+            
+            const volText = document.createElement('span');
+            volText.textContent = volPercent + '%';
+            
+            volRow.appendChild(volBar);
+            volRow.appendChild(volText);
+            chip.appendChild(volRow);
+
+            container.appendChild(chip);
+        });
     }
 
     async initiateRelay() {
@@ -385,6 +659,8 @@ class AudioRelayPlayer {
             }
             this.updatePlayUI(false);
             this.currentState.is_playing = false;
+            this.currentState.progress = adjustedProgress;
+            this.updateProgressDisplay(adjustedProgress);
             document.getElementById('relayStatusText').textContent = '已切换到其他设备';
             if (isSource && !isTarget) {
                 setTimeout(() => {
@@ -406,6 +682,8 @@ class AudioRelayPlayer {
             this.currentState.is_playing = true;
             this.currentState.audio_url = audio_url;
             this.currentState.device_id = this.deviceId;
+            this.currentState.progress = adjustedProgress;
+            this.updateProgressDisplay(adjustedProgress);
             document.getElementById('relayStatusText').textContent = '接力成功！';
             this.hideRelayOverlay();
             
@@ -539,6 +817,18 @@ class AudioRelayPlayer {
         if (this.relaySafetyTimeout) {
             clearTimeout(this.relaySafetyTimeout);
             this.relaySafetyTimeout = null;
+        }
+        if (this.volumeUploadTimer) {
+            clearTimeout(this.volumeUploadTimer);
+            this.volumeUploadTimer = null;
+        }
+        if (this.syncDebounceTimer) {
+            clearTimeout(this.syncDebounceTimer);
+            this.syncDebounceTimer = null;
+        }
+        if (this.progressHintTimer) {
+            clearTimeout(this.progressHintTimer);
+            this.progressHintTimer = null;
         }
         if (this.ws) {
             this.ws.close();

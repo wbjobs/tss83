@@ -226,6 +226,40 @@ class WhiteNoisePlayer {
         return this.isPlaying;
     }
 
+    seek(newProgress, preserveFade = true) {
+        if (!this.audioContext) return;
+        
+        const wasPlaying = this.isPlaying;
+        const currentFadeGain = this.fadeGain ? this.fadeGain.gain.value : 1;
+        
+        if (this.noiseNode) {
+            try {
+                this.noiseNode.stop();
+                this.noiseNode.disconnect();
+            } catch (e) {}
+            this.noiseNode = null;
+        }
+        
+        this.progress = Math.max(0, newProgress);
+        
+        if (wasPlaying) {
+            const now = this.audioContext.currentTime;
+            this.fadeGain.gain.cancelScheduledValues(now);
+            
+            if (preserveFade && currentFadeGain > 0) {
+                this.fadeGain.gain.setValueAtTime(currentFadeGain, now);
+            } else {
+                this.fadeGain.gain.setValueAtTime(1, now);
+            }
+            
+            this.noiseNode = this.createNoiseNode();
+            this.startTime = now - this.progress;
+            
+            this.noiseNode.start(0, this.progress % this.noiseBuffer.duration);
+            this.isPlaying = true;
+        }
+    }
+
     async relayOut(duration) {
         const result = await this.fadeOut(duration);
         return result;

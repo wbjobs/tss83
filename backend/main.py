@@ -3,7 +3,7 @@ import json
 import time
 import uuid
 import hashlib
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Depends, status
@@ -15,7 +15,8 @@ from dotenv import load_dotenv
 
 from models import (
     UserLogin, UserToken, AudioState, RelayRequest,
-    RelayCommand, WebSocketMessage
+    RelayCommand, WebSocketMessage, DeviceVolumePref,
+    SyncProgressRequest, SyncProgressCommand, DeviceListUpdate, DeviceInfo
 )
 
 load_dotenv()
@@ -23,9 +24,10 @@ load_dotenv()
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 FADE_DURATION = float(os.getenv("FADE_DURATION", "3.0"))
 SECRET_KEY = os.getenv("SECRET_KEY", "audio_relay_secret_key_2024")
+MAX_DEVICES_PER_USER = 3
 
 redis_client: Optional[redis.Redis] = None
-active_connections: Dict[str, List[WebSocket]] = {}
+active_connections: Dict[str, Dict[str, WebSocket]] = {}
 
 
 def get_redis_client() -> redis.Redis:
@@ -146,6 +148,97 @@ async def update_audio_state(state: AudioState):
     return {"status": "success", "state": state.model_dump()}
 
 
+@app.post("/api/device/volume")
+async def set_device_volume(pref: DeviceVolumePref):
+    if not redis_client:
+        raise HTTPException(status_code=503, detail="Redis not available")
+    
+    pref.timestamp = time.time()
+    volume_key = f"user:{pref.user_id}:device:{pref.device_id}:volume"
+    await redis_client.set(volume_key, json.dumps({
+        "volume": pref.volume,
+        "timestamp": pref.timestamp
+    }))
+    
+    return {"status": "success", "volume": pref.volume}
+
+
+@app.get("/api/device/volume/{user_id}/{device_id}")
+async def get_device_volume(user_id: str, device_id: str):
+    if not redis_client:
+        raise HTTPException(status_code=503, detail="Redis not available")
+    
+    volume_key = f"user:{user_id}:device:{device_id}:volume"
+    data = await redis_client.get(volume_key)
+    
+    if data is None:
+        return {"user_id": user_id, "device_id": device_id, "volume": 0.7, "timestamp": time.time()}
+    
+    return {"user_id": user_id, "device_id": device_id, **json.loads(data)}
+
+
+@app.get("/api/user/{user_id}/devices")
+async def get_user_devices(user_id: str):
+    if not redis_client:
+        raise HTTPException(status_code=503, detail="Redis not available")
+    
+    devices = []
+    
+    if user_id in active_connections:
+        for device_id in active_connections[user_id].keys():
+            volume_key = f"user:{user_id}:device:{device_id}:volume"
+            vol_data = await redis_client.get(volume_key)
+            volume = json.loads(vol_data)["volume"] if vol_data else None
+            devices.append(DeviceInfo(
+                device_id=device_id,
+                connected=True,
+                volume=volume
+            ))
+    
+    return {"user_id": user_id, "devices": [d.model_dump() for d in devices]}
+
+
+async def handle_sync_progress(sync_req: SyncProgressRequest):
+    if not redis_client:
+        return None
+    
+    sync_now = time.time()
+    
+    state_key = f"user:{sync_req.user_id}:audio_state"
+    state = AudioState(
+        user_id=sync_req.user_id,
+        audio_url=sync_req.audio_url,
+        progress=sync_req.progress,
+        is_playing=sync_req.is_playing,
+        device_id=sync_req.device_id,
+        timestamp=sync_now
+    )
+    await redis_client.set(state_key, state.model_dump_json())
+    
+    sync_cmd = SyncProgressCommand(
+        type="sync_progress",
+        user_id=sync_req.user_id,
+        from_device_id=sync_req.device_id,
+        audio_url=sync_req.audio_url,
+        progress=sync_req.progress,
+        is_playing=sync_req.is_playing,
+        timestamp=sync_now
+    )
+    
+    await broadcast_to_user(sync_req.user_id, sync_cmd.model_dump_json())
+    await broadcast_device_list(sync_req.user_id)
+    
+    return sync_cmd
+
+
+@app.post("/api/sync/progress")
+async def sync_progress_endpoint(sync_req: SyncProgressRequest):
+    result = await handle_sync_progress(sync_req)
+    if result is None:
+        raise HTTPException(status_code=503, detail="Redis not available")
+    return {"status": "success", "command": result.model_dump()}
+
+
 @app.post("/api/relay")
 async def initiate_relay(relay_request: RelayRequest):
     if not redis_client:
@@ -193,17 +286,62 @@ async def initiate_relay(relay_request: RelayRequest):
     return {"status": "success", "command": relay_command.model_dump()}
 
 
-async def broadcast_to_user(user_id: str, message: str):
+async def broadcast_to_user(user_id: str, message: str, exclude_device_id: Optional[str] = None):
     if user_id in active_connections:
         connections = active_connections[user_id]
         disconnected = []
-        for conn in connections:
+        for dev_id, conn in connections.items():
+            if exclude_device_id and dev_id == exclude_device_id:
+                continue
             try:
                 await conn.send_text(message)
             except Exception:
-                disconnected.append(conn)
-        for conn in disconnected:
-            connections.remove(conn)
+                disconnected.append(dev_id)
+        for dev_id in disconnected:
+            del connections[dev_id]
+
+
+async def broadcast_device_list(user_id: str):
+    if not redis_client or user_id not in active_connections:
+        return
+    
+    devices = []
+    for device_id in active_connections[user_id].keys():
+        volume_key = f"user:{user_id}:device:{device_id}:volume"
+        vol_data = await redis_client.get(volume_key)
+        volume = json.loads(vol_data)["volume"] if vol_data else None
+        devices.append(DeviceInfo(
+            device_id=device_id,
+            connected=True,
+            volume=volume
+        ))
+    
+    update_msg = DeviceListUpdate(
+        type="device_list",
+        user_id=user_id,
+        devices=devices
+    )
+    
+    await broadcast_to_user(user_id, update_msg.model_dump_json())
+
+
+async def cleanup_device_connection(user_id: str, websocket: WebSocket):
+    if user_id not in active_connections:
+        return
+    
+    to_remove = None
+    for dev_id, conn in active_connections[user_id].items():
+        if conn == websocket:
+            to_remove = dev_id
+            break
+    
+    if to_remove:
+        del active_connections[user_id][to_remove]
+        if not active_connections[user_id]:
+            del active_connections[user_id]
+    
+    if user_id in active_connections:
+        await broadcast_device_list(user_id)
 
 
 @app.websocket("/ws/{token}")
@@ -216,17 +354,31 @@ async def websocket_endpoint(websocket: WebSocket, token: str):
         await websocket.close()
         return
     
-    if user_id not in active_connections:
-        active_connections[user_id] = []
-    active_connections[user_id].append(websocket)
+    current_count = len(active_connections.get(user_id, {}))
+    if current_count >= MAX_DEVICES_PER_USER:
+        await websocket.send_text(json.dumps({
+            "type": "error",
+            "data": {"message": f"Maximum {MAX_DEVICES_PER_USER} devices allowed per user"}
+        }))
+        await websocket.close()
+        return
     
+    if user_id not in active_connections:
+        active_connections[user_id] = {}
     device_id = str(uuid.uuid4())
+    active_connections[user_id][device_id] = websocket
     
     try:
         await websocket.send_text(json.dumps({
             "type": "connected",
-            "data": {"device_id": device_id, "user_id": user_id}
+            "data": {
+                "device_id": device_id,
+                "user_id": user_id,
+                "max_devices": MAX_DEVICES_PER_USER
+            }
         }))
+        
+        await broadcast_device_list(user_id)
         
         while True:
             data = await websocket.receive_text()
@@ -249,32 +401,53 @@ async def websocket_endpoint(websocket: WebSocket, token: str):
                     state = AudioState(**state_data)
                     await update_audio_state(state)
                 
+                elif msg_type == "volume_update":
+                    vol_data = message.get("data", {})
+                    vol_pref = DeviceVolumePref(
+                        user_id=user_id,
+                        device_id=vol_data.get("device_id", device_id),
+                        volume=float(vol_data.get("volume", 0.7)),
+                        timestamp=time.time()
+                    )
+                    await set_device_volume(vol_pref)
+                    await broadcast_device_list(user_id)
+                
+                elif msg_type == "sync_progress":
+                    sync_data = message.get("data", {})
+                    sync_req = SyncProgressRequest(
+                        user_id=user_id,
+                        device_id=device_id,
+                        audio_url=sync_data.get("audio_url", ""),
+                        progress=float(sync_data.get("progress", 0.0)),
+                        is_playing=bool(sync_data.get("is_playing", False)),
+                        timestamp=time.time()
+                    )
+                    await handle_sync_progress(sync_req)
+                
                 elif msg_type == "relay_request":
                     relay_data = message.get("data", {})
                     relay_req = RelayRequest(
                         from_device_id=relay_data.get("from_device_id", device_id),
-                        to_device_id=relay_data.get("to_device_id", device_id),
+                        to_device_id=device_id,
                         user_id=user_id
                     )
                     await initiate_relay(relay_req)
                 
             except json.JSONDecodeError:
                 await websocket.send_text(json.dumps({"type": "error", "data": {"message": "Invalid JSON"}}))
+            except Exception as inner_e:
+                print(f"WS inner error for {user_id}/{device_id}: {inner_e}")
+                await websocket.send_text(json.dumps({
+                    "type": "error",
+                    "data": {"message": str(inner_e)}
+                }))
     
     except WebSocketDisconnect:
-        if user_id in active_connections:
-            if websocket in active_connections[user_id]:
-                active_connections[user_id].remove(websocket)
-            if not active_connections[user_id]:
-                del active_connections[user_id]
+        await cleanup_device_connection(user_id, websocket)
     
     except Exception as e:
         print(f"WebSocket error for user {user_id}: {e}")
-        if user_id in active_connections:
-            if websocket in active_connections[user_id]:
-                active_connections[user_id].remove(websocket)
-            if not active_connections[user_id]:
-                del active_connections[user_id]
+        await cleanup_device_connection(user_id, websocket)
 
 
 if __name__ == "__main__":
