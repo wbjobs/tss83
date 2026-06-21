@@ -13,6 +13,7 @@ class WhiteNoisePlayer {
         this.progressInterval = null;
         this.noiseBuffer = null;
         this.filterFrequency = 1000;
+        this._fadeTimeout = null;
     }
 
     async init() {
@@ -96,17 +97,22 @@ class WhiteNoisePlayer {
             this.stopImmediate();
         }
         
+        const now = this.audioContext.currentTime;
+        
+        this.fadeGain.gain.cancelScheduledValues(now);
+        this.fadeGain.gain.setValueAtTime(0, now);
+        
         this.noiseNode = this.createNoiseNode();
         this.progress = startProgress;
-        this.startTime = this.audioContext.currentTime - startProgress;
+        this.startTime = now - startProgress;
         
         this.noiseNode.start(0, startProgress % this.noiseBuffer.duration);
         this.isPlaying = true;
         
         if (fadeDuration > 0) {
-            this.fadeIn(fadeDuration);
+            this._scheduleFadeIn(now, fadeDuration);
         } else {
-            this.fadeGain.gain.setValueAtTime(1, this.audioContext.currentTime);
+            this.fadeGain.gain.setValueAtTime(1, now);
         }
         
         this.startProgressTracking();
@@ -114,10 +120,15 @@ class WhiteNoisePlayer {
         return true;
     }
 
+    _scheduleFadeIn(startTime, duration) {
+        this.fadeGain.gain.setValueAtTime(0, startTime);
+        this.fadeGain.gain.linearRampToValueAtTime(1, startTime + duration);
+    }
+
     fadeIn(duration) {
         const now = this.audioContext.currentTime;
-        this.fadeGain.gain.setValueAtTime(0, now);
-        this.fadeGain.gain.linearRampToValueAtTime(1, now + duration);
+        this.fadeGain.gain.cancelScheduledValues(now);
+        this._scheduleFadeIn(now, duration);
     }
 
     fadeOut(duration) {
@@ -129,13 +140,19 @@ class WhiteNoisePlayer {
             
             const now = this.audioContext.currentTime;
             const currentGain = this.fadeGain.gain.value;
+            
+            this.fadeGain.gain.cancelScheduledValues(now);
             this.fadeGain.gain.setValueAtTime(currentGain, now);
             this.fadeGain.gain.linearRampToValueAtTime(0, now + duration);
             
-            setTimeout(() => {
+            if (this._fadeTimeout) {
+                clearTimeout(this._fadeTimeout);
+            }
+            this._fadeTimeout = setTimeout(() => {
                 if (this.isPlaying) {
                     this.stopImmediate();
                 }
+                this._fadeTimeout = null;
                 resolve();
             }, duration * 1000);
         });
@@ -210,12 +227,36 @@ class WhiteNoisePlayer {
     }
 
     async relayOut(duration) {
-        await this.fadeOut(duration);
+        const result = await this.fadeOut(duration);
+        return result;
     }
 
     async relayIn(audioType, progress, duration) {
         this.audioType = audioType;
         await this.play(progress, duration);
+        if (this._fadeTimeout) {
+            clearTimeout(this._fadeTimeout);
+        }
+        this._fadeTimeout = setTimeout(() => {
+            if (this.isPlaying && this.fadeGain) {
+                const now = this.audioContext.currentTime;
+                this.fadeGain.gain.cancelScheduledValues(now);
+                this.fadeGain.gain.setValueAtTime(1, now);
+            }
+            this._fadeTimeout = null;
+        }, (duration + 0.5) * 1000);
+    }
+
+    ensureFadeComplete() {
+        if (this.isPlaying && this.fadeGain) {
+            const now = this.audioContext.currentTime;
+            this.fadeGain.gain.cancelScheduledValues(now);
+            this.fadeGain.gain.setValueAtTime(1, now);
+        }
+        if (this._fadeTimeout) {
+            clearTimeout(this._fadeTimeout);
+            this._fadeTimeout = null;
+        }
     }
 
     destroy() {

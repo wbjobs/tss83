@@ -85,12 +85,18 @@ class AudioRelayPlayer {
         this.isRelaying = false;
         this.heartbeatInterval = null;
         this.stateUpdateInterval = null;
+        this.relaySafetyTimeout = null;
         this.currentState = {
             audio_url: '',
             progress: 0,
             is_playing: false,
             device_id: ''
         };
+        this.rtt = 0.05;
+        this.rttSamples = [];
+        this.relayRequestSendTime = 0;
+        this.pendingRelayRequest = false;
+        this.lastServerClockOffset = 0;
     }
 
     async init() {
@@ -156,6 +162,9 @@ class AudioRelayPlayer {
         this.ws.onopen = () => {
             this.updateConnectionStatus('connected', '已连接');
             this.startHeartbeat();
+            if (this.isRelaying) {
+                setTimeout(() => this.recoverFromInterruptedRelay(), 500);
+            }
         };
 
         this.ws.onmessage = (event) => {
@@ -190,6 +199,7 @@ class AudioRelayPlayer {
                 break;
 
             case 'pong':
+                this.handlePong(data);
                 break;
 
             case 'state_update':
@@ -317,9 +327,20 @@ class AudioRelayPlayer {
         }
 
         this.isRelaying = true;
+        this.pendingRelayRequest = true;
+        this.relayRequestSendTime = Date.now() / 1000;
         document.getElementById('relayBtn').disabled = true;
         document.getElementById('relayStatusText').textContent = '正在发送接力请求...';
         this.showRelayOverlay('正在接力...');
+
+        const defaultFadeDuration = 3.0;
+        const safetyTimeout = (defaultFadeDuration + 5.0) * 1000;
+        if (this.relaySafetyTimeout) {
+            clearTimeout(this.relaySafetyTimeout);
+        }
+        this.relaySafetyTimeout = setTimeout(() => {
+            this.handleRelayTimeout();
+        }, safetyTimeout);
 
         try {
             this.ws.send(JSON.stringify({
@@ -332,8 +353,7 @@ class AudioRelayPlayer {
             }));
         } catch (e) {
             console.error('Failed to send relay request:', e);
-            this.isRelaying = false;
-            document.getElementById('relayBtn').disabled = false;
+            this.clearRelayState(false);
             document.getElementById('relayStatusText').textContent = '接力失败，请重试';
             this.hideRelayOverlay();
         }
@@ -347,28 +367,41 @@ class AudioRelayPlayer {
 
         if (!isSource && !isTarget) return;
 
-        const serverTime = timestamp;
-        const localTime = Date.now() / 1000;
-        const timeDiff = localTime - serverTime;
-        const adjustedProgress = progress + Math.max(0, timeDiff);
+        this.pendingRelayRequest = false;
+
+        const now = Date.now() / 1000;
+        const oneWayDelay = this.relayRequestSendTime > 0 
+            ? Math.max(0, (now - this.relayRequestSendTime) / 2)
+            : this.rtt / 2;
+        const totalCompensation = oneWayDelay;
+        const adjustedProgress = progress + totalCompensation;
 
         if (isSource) {
             document.getElementById('relayStatusText').textContent = '正在淡出，将切换到其他设备...';
-            await this.player.relayOut(fade_duration);
+            try {
+                await this.player.relayOut(fade_duration);
+            } catch (e) {
+                console.error('Fade out error:', e);
+            }
             this.updatePlayUI(false);
             this.currentState.is_playing = false;
             document.getElementById('relayStatusText').textContent = '已切换到其他设备';
-            setTimeout(() => {
-                if (!this.isRelaying) {
-                    document.getElementById('relayStatusText').textContent = '准备就绪';
-                }
-            }, 2000);
+            if (isSource && !isTarget) {
+                setTimeout(() => {
+                    this.clearRelayState(true);
+                }, 2000);
+            }
         }
 
         if (isTarget) {
             document.getElementById('relayStatusText').textContent = '正在淡入，接管播放...';
             this.updateTrackTitle(audio_url);
-            await this.player.relayIn(audio_url, adjustedProgress, fade_duration);
+            try {
+                await this.player.relayIn(audio_url, adjustedProgress, fade_duration);
+            } catch (e) {
+                console.error('Fade in error:', e);
+                this.player.ensureFadeComplete();
+            }
             this.updatePlayUI(true);
             this.currentState.is_playing = true;
             this.currentState.audio_url = audio_url;
@@ -377,13 +410,52 @@ class AudioRelayPlayer {
             this.hideRelayOverlay();
             
             setTimeout(() => {
-                document.getElementById('relayStatusText').textContent = '准备就绪';
-                document.getElementById('relayBtn').disabled = false;
-                this.isRelaying = false;
+                this.clearRelayState(true);
+                this.player.ensureFadeComplete();
             }, 2000);
         }
 
         this.sendStateUpdate();
+    }
+
+    handleRelayTimeout() {
+        console.warn('Relay operation timed out, recovering...');
+        if (this.player.isPlayingState()) {
+            this.player.ensureFadeComplete();
+            this.updatePlayUI(true);
+        }
+        this.clearRelayState(false);
+        document.getElementById('relayStatusText').textContent = '接力超时，已恢复';
+        this.hideRelayOverlay();
+    }
+
+    recoverFromInterruptedRelay() {
+        if (!this.isRelaying) return;
+        console.log('Recovering from interrupted relay...');
+        if (this.player.isPlayingState()) {
+            this.player.ensureFadeComplete();
+            this.updatePlayUI(true);
+        }
+        this.clearRelayState(false);
+        document.getElementById('relayStatusText').textContent = '已从异常中恢复';
+        this.hideRelayOverlay();
+        setTimeout(() => {
+            document.getElementById('relayStatusText').textContent = '准备就绪';
+        }, 2000);
+    }
+
+    clearRelayState(success) {
+        this.isRelaying = false;
+        this.pendingRelayRequest = false;
+        this.relayRequestSendTime = 0;
+        document.getElementById('relayBtn').disabled = false;
+        if (this.relaySafetyTimeout) {
+            clearTimeout(this.relaySafetyTimeout);
+            this.relaySafetyTimeout = null;
+        }
+        if (success) {
+            document.getElementById('relayStatusText').textContent = '准备就绪';
+        }
     }
 
     showRelayOverlay(text) {
@@ -407,9 +479,12 @@ class AudioRelayPlayer {
         this.stopHeartbeat();
         this.heartbeatInterval = setInterval(() => {
             if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-                this.ws.send(JSON.stringify({ type: 'ping' }));
+                this.ws.send(JSON.stringify({
+                    type: 'ping',
+                    data: { timestamp: Date.now() / 1000 }
+                }));
             }
-        }, 30000);
+        }, 10000);
 
         this.stateUpdateInterval = setInterval(() => {
             if (this.player.isPlayingState()) {
@@ -419,6 +494,33 @@ class AudioRelayPlayer {
                 this.updateProgressUI();
             }
         }, 1000);
+
+        setTimeout(() => {
+            if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+                this.ws.send(JSON.stringify({
+                    type: 'ping',
+                    data: { timestamp: Date.now() / 1000 }
+                }));
+            }
+        }, 500);
+    }
+
+    handlePong(data) {
+        const clientTimestamp = data.client_timestamp;
+        const serverTimestamp = data.server_timestamp;
+        const recvTime = Date.now() / 1000;
+
+        if (clientTimestamp > 0) {
+            const rtt = recvTime - clientTimestamp;
+            this.rttSamples.push(rtt);
+            if (this.rttSamples.length > 10) {
+                this.rttSamples.shift();
+            }
+            const sorted = [...this.rttSamples].sort((a, b) => a - b);
+            this.rtt = sorted[Math.floor(sorted.length / 2)];
+            const oneWay = this.rtt / 2;
+            this.lastServerClockOffset = (serverTimestamp + oneWay) - recvTime;
+        }
     }
 
     stopHeartbeat() {
@@ -434,6 +536,10 @@ class AudioRelayPlayer {
 
     cleanup() {
         this.stopHeartbeat();
+        if (this.relaySafetyTimeout) {
+            clearTimeout(this.relaySafetyTimeout);
+            this.relaySafetyTimeout = null;
+        }
         if (this.ws) {
             this.ws.close();
             this.ws = null;

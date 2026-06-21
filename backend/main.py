@@ -151,6 +151,8 @@ async def initiate_relay(relay_request: RelayRequest):
     if not redis_client:
         raise HTTPException(status_code=503, detail="Redis not available")
     
+    relay_now = time.time()
+    
     state_key = f"user:{relay_request.user_id}:audio_state"
     state_data = await redis_client.get(state_key)
     
@@ -162,7 +164,7 @@ async def initiate_relay(relay_request: RelayRequest):
     audio_url = audio_state["audio_url"]
     
     if audio_state["is_playing"]:
-        elapsed = time.time() - audio_state["timestamp"]
+        elapsed = relay_now - audio_state["timestamp"]
         current_progress += elapsed
     
     relay_command = RelayCommand(
@@ -173,7 +175,7 @@ async def initiate_relay(relay_request: RelayRequest):
         audio_url=audio_url,
         progress=current_progress,
         fade_duration=FADE_DURATION,
-        timestamp=time.time()
+        timestamp=relay_now
     )
     
     await broadcast_to_user(relay_request.user_id, relay_command.model_dump_json())
@@ -184,7 +186,7 @@ async def initiate_relay(relay_request: RelayRequest):
         progress=current_progress,
         is_playing=True,
         device_id=relay_request.to_device_id,
-        timestamp=time.time()
+        timestamp=relay_now
     )
     await redis_client.set(state_key, new_state.model_dump_json())
     
@@ -233,7 +235,14 @@ async def websocket_endpoint(websocket: WebSocket, token: str):
                 msg_type = message.get("type")
                 
                 if msg_type == "ping":
-                    await websocket.send_text(json.dumps({"type": "pong", "data": {"timestamp": time.time()}}))
+                    client_timestamp = message.get("data", {}).get("timestamp", 0) if message.get("data") else 0
+                    await websocket.send_text(json.dumps({
+                        "type": "pong",
+                        "data": {
+                            "client_timestamp": client_timestamp,
+                            "server_timestamp": time.time()
+                        }
+                    }))
                 
                 elif msg_type == "state_update":
                     state_data = message.get("data", {})
