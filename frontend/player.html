@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>音频接力 - 播放器</title>
+    <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body class="player-body">
+    <div class="player-container">
+        <header class="player-header">
+            <div class="user-info">
+                <span class="user-avatar" id="userAvatar">?</span>
+                <div>
+                    <span class="username" id="usernameDisplay">用户</span>
+                    <span class="device-id" id="deviceIdDisplay">设备: --</span>
+                </div>
+            </div>
+            <button class="btn-logout" id="logoutBtn">退出</button>
+        </header>
+
+        <main class="player-main">
+            <div class="visualizer-container">
+                <div class="visualizer" id="visualizer">
+                    <div class="bar"></div>
+                    <div class="bar"></div>
+                    <div class="bar"></div>
+                    <div class="bar"></div>
+                    <div class="bar"></div>
+                    <div class="bar"></div>
+                    <div class="bar"></div>
+                    <div class="bar"></div>
+                    <div class="bar"></div>
+                    <div class="bar"></div>
+                </div>
+                <div class="play-status" id="playStatus">
+                    <span class="status-dot"></span>
+                    <span id="statusText">已停止</span>
+                </div>
+            </div>
+
+            <div class="track-info">
+                <h2 id="trackTitle">白噪音 - 雨声</h2>
+                <p class="track-progress" id="trackProgress">00:00 / --:--</p>
+            </div>
+
+            <div class="audio-selector">
+                <label>选择白噪音</label>
+                <select id="audioSelect" class="select-control">
+                    <option value="rain">雨声</option>
+                    <option value="forest">森林</option>
+                    <option value="ocean">海浪</option>
+                    <option value="fire">壁炉</option>
+                    <option value="wind">风声</option>
+                </select>
+            </div>
+
+            <div class="volume-control">
+                <label>
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                        <path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"/>
+                    </svg>
+                    音量
+                </label>
+                <input type="range" id="volumeSlider" min="0" max="1" step="0.01" value="0.7" class="volume-slider">
+                <span id="volumeValue">70%</span>
+            </div>
+
+            <div class="control-buttons">
+                <button class="btn-control btn-play" id="playBtn">
+                    <svg viewBox="0 0 24 24" fill="currentColor" id="playIcon">
+                        <polygon points="5 3 19 12 5 21 5 3"/>
+                    </svg>
+                    <span id="playBtnText">播放</span>
+                </button>
+                <button class="btn-control btn-stop" id="stopBtn">
+                    <svg viewBox="0 0 24 24" fill="currentColor">
+                        <rect x="6" y="6" width="12" height="12"/>
+                    </svg>
+                    <span>停止</span>
+                </button>
+            </div>
+
+            <div class="relay-section">
+                <div class="relay-status" id="relayStatus">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <path d="M17 1l4 4-4 4"/>
+                        <path d="M3 11V9a4 4 0 0 1 4-4h14"/>
+                        <path d="M7 23l-4-4 4-4"/>
+                        <path d="M21 13v2a4 4 0 0 1-4 4H3"/>
+                    </svg>
+                    <span id="relayStatusText">准备就绪</span>
+                </div>
+                <button class="btn-relay" id="relayBtn">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <polyline points="17 1 21 5 17 9"/>
+                        <path d="M3 11V9a4 4 0 0 1 4-4h14"/>
+                        <polyline points="7 23 3 19 7 15"/>
+                        <path d="M21 13v2a4 4 0 0 1-4 4H3"/>
+                    </svg>
+                    <span>接力到本设备</span>
+                </button>
+                <div class="other-devices" id="otherDevices" style="display: none;">
+                    <p>其他在线设备:</p>
+                    <div id="devicesList"></div>
+                </div>
+            </div>
+
+            <div class="connection-status">
+                <span class="conn-indicator" id="connIndicator"></span>
+                <span id="connStatus">连接中...</span>
+            </div>
+        </main>
+    </div>
+
+    <div class="relay-overlay" id="relayOverlay" style="display: none;">
+        <div class="relay-animation">
+            <div class="relay-circle"></div>
+            <div class="relay-text" id="relayOverlayText">正在接力...</div>
+        </div>
+    </div>
+
+    <script src="/static/js/audio.js"></script>
+    <script src="/static/js/app.js"></script>
+    <script>
+        const player = new AudioRelayPlayer();
+        player.init();
+    </script>
+</body>
+</html>
